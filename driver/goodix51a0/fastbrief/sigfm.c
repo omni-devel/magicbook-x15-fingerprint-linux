@@ -265,21 +265,17 @@ compute_descriptor(const uint8_t *img, int w, const OrbKeypoint *kp,
  * Hamming distance between two 32-byte descriptors
  * ---------------------------------------------------------------------- */
 
-static int
+static inline int
 hamming_dist(const uint8_t *a, const uint8_t *b)
 {
-  int dist = 0;
-  for (int i = 0; i < DESC_BYTES; i++)
-    {
-      uint8_t x = a[i] ^ b[i];
-      /* Brian Kernighan bit-count */
-      while (x)
-        {
-          dist++;
-          x &= (uint8_t)(x - 1u);
-        }
-    }
-  return dist;
+  uint64_t wa[4], wb[4];
+
+  memcpy(wa, a, DESC_BYTES);
+  memcpy(wb, b, DESC_BYTES);
+  return __builtin_popcountll(wa[0] ^ wb[0]) +
+         __builtin_popcountll(wa[1] ^ wb[1]) +
+         __builtin_popcountll(wa[2] ^ wb[2]) +
+         __builtin_popcountll(wa[3] ^ wb[3]);
 }
 
 /* -------------------------------------------------------------------------

@@ -2855,6 +2855,26 @@ gx_prepare_capture_context_once (FpiDeviceGoodix51A0 *self,
    * copy of the LAST proven-clean calibration from before S3 may be used
    * solely to let the ordinary quality and matcher gates process that first
    * real finger. Longer sleep or partial contact retains cold calibration. */
+  /* Fast S3 resume: reuse the proven-clean RAM background + FDT baseline
+   * captured right before sleep instead of spending ~2 seconds recapturing it
+   * on lid open. Biometric matching still runs strict threshold=7 on the live
+   * finger frame. */
+  if (!capture_diagnostic && self->s3_saved_bg && self->s3_saved_abs > 0)
+    {
+      if (!self->bg_frame)
+        self->bg_frame = g_malloc (sizeof (guint16) * GOODIX_IMG_PIXELS);
+      memcpy (self->bg_frame, self->s3_saved_bg,
+              sizeof (guint16) * GOODIX_IMG_PIXELS);
+      memcpy (self->fdt_base, self->s3_saved_fdt, sizeof self->fdt_base);
+      self->fdt_abs = self->s3_saved_abs;
+      self->have_fdt = TRUE;
+      self->bg_dirty = FALSE;
+      self->bg_last_refresh_us = g_get_monotonic_time ();
+      fp_warn ("GXFP51A0 FAST_S3_RESUME restored clean pre-sleep background "
+               "(floor=%d)", self->fdt_abs);
+      return TRUE;
+    }
+
   if (!capture_diagnostic && gx_s3_try_early_finger_reference (self))
     return TRUE;
 
@@ -2989,7 +3009,7 @@ gx_prepare_capture_context_once (FpiDeviceGoodix51A0 *self,
         int nb = 0;
         int baseline_mean;
 
-        for (q = 0; q < 4; q++)
+        for (q = 0; q < 2; q++)
           {
             guint8 touchflag = 0;
 
@@ -3003,7 +3023,7 @@ gx_prepare_capture_context_once (FpiDeviceGoodix51A0 *self,
               }
           }
 
-        if (!nb || (gx_fdt_custom_floor () && nb != 4))
+        if (!nb || (gx_fdt_custom_floor () && nb != 2))
           continue;
 
         for (k = 0; k < (int) GXFP_FDT_ZONE_COUNT; k++)
@@ -4314,7 +4334,7 @@ gx_score_probe_against_print (FpPrint *tmpl,
       g_strcmp0 (g_getenv ("GXFP_ROTATION_RESCUE_QA"), "1") == 0 &&
       best >= 3 && best < GX_MATCH_THRESHOLD && views)
     {
-      static const double angles[] = { -12.0, 12.0, -6.0, 6.0 };
+      static const double angles[] = { -10.0, 10.0 };
       static const double additional_angles[] = { -18.0, 18.0 };
       gboolean wide_rotation =
         g_strcmp0 (g_getenv ("GXFP_WIDE_ROTATION_QA"), "1") == 0;
@@ -5592,9 +5612,9 @@ gx_dev_open (FpDevice *dev)
        * kernel spidev child from inside a live FpDevice (udev removal race). */
       fp_warn ("GXFP51A0 NATIVE_COLD_QUIESCE before SPI open");
       gx_transport_close (self);
-      g_usleep (G_USEC_PER_SEC);
+      g_usleep (20000);
       gx_reset_detached_s3_boundary (self);
-      g_usleep (G_USEC_PER_SEC);
+      g_usleep (50000);
       self->force_cold_reset = FALSE;
     }
 
