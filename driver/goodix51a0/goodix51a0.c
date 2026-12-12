@@ -1904,7 +1904,7 @@ gx_fdt_drop (const int *base, const int *cur)
 
 /* One user-visible press is one biometric sample.  Hidden second captures made
  * the previous enrollment slow and did not add controlled diversity. */
-#define GX_ENROLL_STAGES             16
+#define GX_ENROLL_STAGES             25
 #define GX_VIEWS_PER_STAGE            1
 #define GX_ENROLL_VIEWS              GX_ENROLL_STAGES
 
@@ -3683,7 +3683,7 @@ enum {
 #define GX_POLL_MAX    300     /* about 30 s before giving up */
 #define GX_POLL_OFF    100     /* about 10 s to wait for release */
 #define GX_RECOVERY_OFF_POLLS 2 /* ~1 s worst-case with failed FDT probes */
-#define GX_VERIFY_MAX_ATTEMPTS 3 /* physical presses; fixed budget */
+#define GX_VERIFY_MAX_ATTEMPTS 1 /* report each press immediately to PAM/GNOME */
 
 /* Only at initial cold login: an FDT threshold can trigger on 2/6 zones
  * before the finger reaches the full 5/6 coverage, wasting one of the three
@@ -4327,23 +4327,17 @@ gx_score_probe_against_print (FpPrint *tmpl,
           }
     }
 
-  /* QA54: extra orientation coverage, same authenticated frame. Strict
-   * baseline>=3 and corroborating SAME-VIEW photometric agreement required
-   * before any rotated FAST/BRIEF score can authenticate. */
+  /* Fast POPCNT rotation coverage up to +/-40 deg for angled finger touches
+   * (e.g. reaching the power button sideways while typing). Strict RANSAC
+   * score>=7 plus bandpass photometric agreement remain mandatory. */
   if (rotation_verify &&
-      g_strcmp0 (g_getenv ("GXFP_ROTATION_RESCUE_QA"), "1") == 0 &&
-      best >= 3 && best < GX_MATCH_THRESHOLD && views)
+      best < GX_MATCH_THRESHOLD && views)
     {
-      static const double angles[] = { -10.0, 10.0 };
-      static const double additional_angles[] = { -18.0, 18.0 };
-      gboolean wide_rotation =
-        g_strcmp0 (g_getenv ("GXFP_WIDE_ROTATION_QA"), "1") == 0;
-      guint angle_count = G_N_ELEMENTS (angles) +
-                          (wide_rotation ? G_N_ELEMENTS (additional_angles) : 0);
+      static const double angles[] = { -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0 };
+      guint angle_count = G_N_ELEMENTS (angles);
       for (guint a = 0; a < angle_count; a++)
         {
-          double angle = a < G_N_ELEMENTS (angles)
-                           ? angles[a] : additional_angles[a - G_N_ELEMENTS (angles)];
+          double angle = angles[a];
           g_autoptr(GxSiftFeatures) rotated = NULL;
           rotated = gx_sift_rotate_extract (probe, angle);
           if (!rotated || gx_sift_keypoints (rotated) < GX_MIN_CAPTURE_KEYPOINTS)
@@ -4357,8 +4351,8 @@ gx_score_probe_against_print (FpPrint *tmpl,
                   !gx_sift_pixel_overlap_metrics (rotated, view,
                      &inliers, &overlap, &zncc, &agree) ||
                   overlap < GX_PIXEL_RESCUE_MIN_OVERLAP ||
-                  zncc < GX_PIXEL_RESCUE_MIN_ZNCC_MILLI ||
-                  agree < GX_PIXEL_RESCUE_MIN_AGREE_PERMILLE)
+                  zncc < 700 ||
+                  agree < 820)
                 continue;
               fp_warn ("GXFP51A0 ROTATION_RESCUE_QA angle=%d baseline=%d "
                        "rotated_score=%d view=%u overlap=%d zncc=%d agree=%d",

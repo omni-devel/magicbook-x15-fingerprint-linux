@@ -979,7 +979,7 @@ sigfm_rotate_extract (const SigfmImgInfo *probe, double degrees)
   double cs, sn, cx, cy, radians;
 
   if (!probe || !probe->pix || probe->width != 80 || probe->height != 64 ||
-      !isfinite (degrees) || fabs (degrees) > 20.0)
+      !isfinite (degrees) || fabs (degrees) > 45.0)
     return NULL;
   w = probe->width;
   h = probe->height;
