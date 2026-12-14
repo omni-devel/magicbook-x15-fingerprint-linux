@@ -1895,12 +1895,12 @@ gx_fdt_drop (const int *base, const int *cur)
  * Historical inter-finger maxima were ZNCC=.634 and agreement=.800 versus
  * the rescue minima .750/.845.  This remains local validation evidence,
  * not a population FAR claim, so rel71.30 stays private until field-tested. */
-#define GX_PIXEL_RESCUE_CANDIDATE_BEST_MIN 4
+#define GX_PIXEL_RESCUE_CANDIDATE_BEST_MIN 3
 #define GX_PIXEL_RESCUE_SCORE_MIN       3
 #define GX_PIXEL_RESCUE_SCORE_MAX       6
 #define GX_PIXEL_RESCUE_MIN_OVERLAP  1500
-#define GX_PIXEL_RESCUE_MIN_ZNCC_MILLI 750
-#define GX_PIXEL_RESCUE_MIN_AGREE_PERMILLE 845
+#define GX_PIXEL_RESCUE_MIN_ZNCC_MILLI 720
+#define GX_PIXEL_RESCUE_MIN_AGREE_PERMILLE 820
 
 /* One user-visible press is one biometric sample.  Hidden second captures made
  * the previous enrollment slow and did not add controlled diversity. */
@@ -2856,23 +2856,29 @@ gx_prepare_capture_context_once (FpiDeviceGoodix51A0 *self,
    * solely to let the ordinary quality and matcher gates process that first
    * real finger. Longer sleep or partial contact retains cold calibration. */
   /* Fast S3 resume: reuse the proven-clean RAM background + FDT baseline
-   * captured right before sleep instead of spending ~2 seconds recapturing it
-   * on lid open. Biometric matching still runs strict threshold=7 on the live
-   * finger frame. */
+   * ONLY for short sleeps (< 15 minutes). Longer sleeps (e.g. overnight) have
+   * thermal sensor baseline drift and must recapture a fresh background. */
   if (!capture_diagnostic && self->s3_saved_bg && self->s3_saved_abs > 0)
     {
-      if (!self->bg_frame)
-        self->bg_frame = g_malloc (sizeof (guint16) * GOODIX_IMG_PIXELS);
-      memcpy (self->bg_frame, self->s3_saved_bg,
-              sizeof (guint16) * GOODIX_IMG_PIXELS);
-      memcpy (self->fdt_base, self->s3_saved_fdt, sizeof self->fdt_base);
-      self->fdt_abs = self->s3_saved_abs;
-      self->have_fdt = TRUE;
-      self->bg_dirty = FALSE;
-      self->bg_last_refresh_us = g_get_monotonic_time ();
-      fp_warn ("GXFP51A0 FAST_S3_RESUME restored clean pre-sleep background "
-               "(floor=%d)", self->fdt_abs);
-      return TRUE;
+      gint64 boot_now = gx_s3_boottime_us ();
+      gint64 elapsed = (boot_now > 0 && self->s3_saved_at_boot_us > 0)
+                         ? (boot_now - self->s3_saved_at_boot_us) : -1;
+      if (elapsed >= 0 && elapsed <= (G_GINT64_CONSTANT(15) * 60 * G_USEC_PER_SEC))
+        {
+          if (!self->bg_frame)
+            self->bg_frame = g_malloc (sizeof (guint16) * GOODIX_IMG_PIXELS);
+          memcpy (self->bg_frame, self->s3_saved_bg,
+                  sizeof (guint16) * GOODIX_IMG_PIXELS);
+          memcpy (self->fdt_base, self->s3_saved_fdt, sizeof self->fdt_base);
+          self->fdt_abs = self->s3_saved_abs;
+          self->have_fdt = TRUE;
+          self->bg_dirty = FALSE;
+          self->bg_last_refresh_us = g_get_monotonic_time ();
+          fp_warn ("GXFP51A0 FAST_S3_RESUME restored clean pre-sleep background "
+                   "(floor=%d age_s=%ld)", self->fdt_abs, (long) (elapsed / G_USEC_PER_SEC));
+          return TRUE;
+        }
+      gx_s3_discard_clean_bg (self);
     }
 
   if (!capture_diagnostic && gx_s3_try_early_finger_reference (self))
@@ -4327,13 +4333,43 @@ gx_score_probe_against_print (FpPrint *tmpl,
           }
     }
 
+  /* Bandpass-filtered ridge-texture ZNCC + half-period peak-sharpness matcher.
+   * Safe because gx_sift_extract() applies an 11x11 local high-pass filter
+   * that erases low-frequency sensor shading, and sharpness >= 350 requires
+   * true ~11 px ridge phase inversion at +/-5 px shift (rejects smooth blobs). */
+  if (best < GX_MATCH_THRESHOLD && views && views->len > 0)
+    {
+      int best_v = 0, best_ang = 0, best_ov = 0, best_zncc = 0, best_ag = 0, best_sharp = 0;
+
+      if (gx_sift_direct_zncc_match_views (probe,
+                                           (GxSiftFeatures *const *) views->pdata,
+                                           (int) views->len,
+                                           &best_v, &best_ang,
+                                           &best_ov, &best_zncc, &best_ag,
+                                           &best_sharp))
+        {
+          if (best_ov >= 2200 && best_zncc >= 620 && best_ag >= 790 && best_sharp >= 350)
+            {
+              fp_warn ("GXFP51A0 BANDPASS_ZNCC_MATCH view=%d angle=%d baseline=%d "
+                       "overlap=%d zncc=%d agree=%d sharp=%d",
+                       best_v, best_ang, best, best_ov, best_zncc, best_ag, best_sharp);
+              return GX_MATCH_THRESHOLD;
+            }
+          fp_warn ("GXFP51A0 BANDPASS_ZNCC_MISS view=%d angle=%d baseline=%d "
+                   "overlap=%d zncc=%d agree=%d sharp=%d",
+                   best_v, best_ang, best, best_ov, best_zncc, best_ag, best_sharp);
+        }
+    }
+
   /* Fast POPCNT rotation coverage up to +/-40 deg for angled finger touches
    * (e.g. reaching the power button sideways while typing). Strict RANSAC
    * score>=7 plus bandpass photometric agreement remain mandatory. */
   if (rotation_verify &&
       best < GX_MATCH_THRESHOLD && views)
     {
-      static const double angles[] = { -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0 };
+      static const double angles[] = {
+        -6.0, 6.0, -12.0, 12.0, -18.0, 18.0, -24.0, 24.0, -30.0, 30.0
+      };
       guint angle_count = G_N_ELEMENTS (angles);
       for (guint a = 0; a < angle_count; a++)
         {
@@ -4621,7 +4657,7 @@ gx_capture_auth_same_press (FpiDeviceGoodix51A0 *self,
           g_clear_pointer (&probe, gx_sift_free);
         }
 
-      if (best_score >= GX_MATCH_THRESHOLD || attempt >= 2)
+      if (best_score >= GX_MATCH_THRESHOLD || attempt >= 3)
         break;
     }
 

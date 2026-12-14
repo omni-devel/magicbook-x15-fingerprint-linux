@@ -1166,9 +1166,10 @@ sigfm_direct_zncc_match_views (const SigfmImgInfo *probe,
                                int *out_angle_deg,
                                int *out_overlap,
                                int *out_zncc_milli,
-                               int *out_agree_permille)
+                               int *out_agree_permille,
+                               int *out_sharpness)
 {
-  static const int angles[] = { 0, -6, 6, -12, 12, -18, 18 };
+  static const int angles[] = { 0, -6, 6, -12, 12, -18, 18, -24, 24 };
   enum { N_ANGLES = (int) (sizeof (angles) / sizeof (angles[0])) };
   uint8_t *ec_all = NULL;
   uint8_t prot[80 * 64];
@@ -1176,6 +1177,7 @@ sigfm_direct_zncc_match_views (const SigfmImgInfo *probe,
   uint8_t pc[40 * 32];
   uint8_t pcmask[40 * 32];
   int best_zncc = -1000, best_ov = 0, best_ag = 0, best_v = 0, best_ang = 0;
+  int best_sharp = 0;
 
   if (!probe || !probe->pix || probe->width != 80 || probe->height != 64 ||
       !views || n_views <= 0)
@@ -1206,7 +1208,7 @@ sigfm_direct_zncc_match_views (const SigfmImgInfo *probe,
           for (int dy = -8; dy <= 8; dy++)
             for (int dx = -10; dx <= 10; dx++)
               {
-                int z = zncc_eval_shift (pc, pcmask, ec, 40, 32, dx, dy, 420, NULL, NULL);
+                int z = zncc_eval_shift (pc, pcmask, ec, 40, 32, dx, dy, 480, NULL, NULL);
                 if (z > a_best)
                   {
                     a_best = z;
@@ -1217,31 +1219,54 @@ sigfm_direct_zncc_match_views (const SigfmImgInfo *probe,
               }
         }
 
-      if (a_best >= 350)
+      if (a_best >= 300)
         {
           const SigfmImgInfo *enr = views[a_v];
+          int f_best = -1000, f_dx = 0, f_dy = 0, f_ov = 0;
+
           for (int dy = a_dy * 2 - 2; dy <= a_dy * 2 + 2; dy++)
             for (int dx = a_dx * 2 - 2; dx <= a_dx * 2 + 2; dx++)
               {
                 int ov = 0;
                 int z = zncc_eval_shift (prot, pmask, enr->pix, 80, 64,
-                                         dx, dy, 1800, &ov, NULL);
-                if (z > best_zncc)
+                                         dx, dy, 2000, &ov, NULL);
+                if (z > f_best)
                   {
-                    int ag = 0;
-                    zncc_eval_shift (prot, pmask, enr->pix, 80, 64,
-                                     dx, dy, 1800, &ov, &ag);
-                    best_zncc = z;
-                    best_ov = ov;
-                    best_ag = ag;
-                    best_v = a_v;
-                    best_ang = angles[a];
+                    f_best = z;
+                    f_dx = dx;
+                    f_dy = dy;
+                    f_ov = ov;
                   }
               }
 
-          /* Early exit as soon as an angle clears the acceptance gate (~20 ms at 0 deg) */
-          if ((best_ov >= 2500 && best_zncc >= 680 && best_ag >= 750) ||
-              (best_ov >= 1800 && best_zncc >= 710 && best_ag >= 770))
+          if (f_best > best_zncc)
+            {
+              int ag = 0, ov2 = f_ov;
+              zncc_eval_shift (prot, pmask, enr->pix, 80, 64,
+                               f_dx, f_dy, 2000, &ov2, &ag);
+
+              /* Measure peak sharpness at half-ridge-period (+/-5 px): real
+               * ridges invert phase (sharp drop >= 350); smooth blobs stay flat. */
+              static const int offs[4][2] = { { 5, 0 }, { -5, 0 }, { 0, 5 }, { 0, -5 } };
+              int min_nb = f_best;
+              for (int k = 0; k < 4; k++)
+                {
+                  int nz = zncc_eval_shift (prot, pmask, enr->pix, 80, 64,
+                                            f_dx + offs[k][0], f_dy + offs[k][1],
+                                            1500, NULL, NULL);
+                  if (nz > -1000 && nz < min_nb)
+                    min_nb = nz;
+                }
+
+              best_zncc = f_best;
+              best_ov = ov2;
+              best_ag = ag;
+              best_v = a_v;
+              best_ang = angles[a];
+              best_sharp = f_best - min_nb;
+            }
+
+          if (best_ov >= 2200 && best_zncc >= 620 && best_ag >= 790 && best_sharp >= 350)
             break;
         }
     }
@@ -1264,6 +1289,8 @@ sigfm_direct_zncc_match_views (const SigfmImgInfo *probe,
     *out_zncc_milli = best_zncc;
   if (out_agree_permille)
     *out_agree_permille = best_ag;
+  if (out_sharpness)
+    *out_sharpness = best_sharp;
   return 1;
 }
 

@@ -67,7 +67,8 @@ extern "C"
                                     int *out_angle_deg,
                                     int *out_overlap,
                                     int *out_zncc_milli,
-                                    int *out_agree_permille);
+                                    int *out_agree_permille,
+                                    int *out_sharpness);
 
 #ifdef __cplusplus
 }

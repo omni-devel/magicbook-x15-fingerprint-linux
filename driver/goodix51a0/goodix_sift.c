@@ -265,12 +265,13 @@ gx_sift_direct_zncc_match_views (const GxSiftFeatures *probe,
                                  int *out_angle_deg,
                                  int *out_overlap,
                                  int *out_zncc_milli,
-                                 int *out_agree_permille)
+                                 int *out_agree_permille,
+                                 int *out_sharpness)
 {
   return sigfm_direct_zncc_match_views (probe, views, n_views,
                                         out_view, out_angle_deg,
                                         out_overlap, out_zncc_milli,
-                                        out_agree_permille);
+                                        out_agree_permille, out_sharpness);
 }
 
 GxSiftFeatures *

@@ -35,6 +35,7 @@ int             gx_sift_direct_zncc_match_views (const GxSiftFeatures *probe,
                                                  int *out_angle_deg,
                                                  int *out_overlap,
                                                  int *out_zncc_milli,
-                                                 int *out_agree_permille);
+                                                 int *out_agree_permille,
+                                                 int *out_sharpness);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (GxSiftFeatures, gx_sift_free)
