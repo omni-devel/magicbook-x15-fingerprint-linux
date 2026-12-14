@@ -120,6 +120,7 @@ struct _FpiDeviceGoodix51A0
   gboolean      capture_retry_seen; /* current frame needed a GET_IMAGE/TLS retry */
   gboolean      capture_pacing_suppressed; /* lifecycle loss is not pacing evidence */
   gboolean      capture_recovery_pending; /* transport failed; rebuild between presses */
+  gboolean      deferred_cleanup_pending; /* positive auth deferred cleanup until close/next session */
   gboolean      bg_dirty;    /* background taken with a finger down */
   gboolean      production_ready; /* TLS + fresh background + FDT prepared during open */
   gboolean      warm_valid;       /* TLS/background/FDT retained across fp_device close */
@@ -1599,6 +1600,37 @@ out:
   OPENSSL_cleanse (rec, GOODIX_RX_MAX);
   OPENSSL_cleanse (plain, GOODIX_RX_MAX);
   return ok;
+}
+
+static void
+gx_flush_deferred_cleanup (FpiDeviceGoodix51A0 *self)
+{
+  gboolean perf_qa;
+  gint64 t_cleanup;
+  gboolean ok;
+
+  if (!self->deferred_cleanup_pending)
+    return;
+  self->deferred_cleanup_pending = FALSE;
+
+  if (self->spi_fd < 0 || self->irq_fd < 0 || !self->tls_up ||
+      self->force_cold_reset || self->capture_recovery_pending)
+    return;
+
+  perf_qa = g_strcmp0 (g_getenv ("GXFP_CAPTURE_PERF_QA"), "1") == 0;
+  t_cleanup = perf_qa ? g_get_monotonic_time () : 0;
+  ok = gx_send_capture_cleanup (self);
+  if (perf_qa)
+    fp_warn ("GXFP51A0 CAPTURE_PERF_QA deferred_cleanup_ms=%ld ok=%d",
+             (long) ((g_get_monotonic_time () - t_cleanup) / 1000),
+             ok ? 1 : 0);
+  if (ok)
+    gx_capture_pacing_success (self);
+  else
+    {
+      fp_warn ("GXFP51A0 deferred post-match cleanup failed; scheduling cold reset on next open");
+      self->force_cold_reset = TRUE;
+    }
 }
 
 
@@ -3082,8 +3114,8 @@ gx_prepare_capture_context_once (FpiDeviceGoodix51A0 *self,
 }
 
 #define GX_PREPARE_ATTEMPTS 2
-#define GX_BG_FRESH_MAX_US (G_GINT64_CONSTANT(20) * G_USEC_PER_SEC)
-G_STATIC_ASSERT (GX_BG_FRESH_MAX_US == G_GINT64_CONSTANT(20000000));
+#define GX_BG_FRESH_MAX_US (G_GINT64_CONSTANT(300) * G_USEC_PER_SEC)
+G_STATIC_ASSERT (GX_BG_FRESH_MAX_US == G_GINT64_CONSTANT(300000000));
 
 static gint64
 gx_background_age_us (FpiDeviceGoodix51A0 *self)
@@ -3274,6 +3306,8 @@ gx_session_start (FpiDeviceGoodix51A0 *self)
       self->force_cold_reset = FALSE;
       return TRUE;
     }
+
+  gx_flush_deferred_cleanup (self);
 
   if (self->capture_recovery_pending)
     {
@@ -3685,20 +3719,20 @@ enum {
   GX_ST_NUM,
 };
 
-#define GX_POLL_MS     100     /* detection polling period */
-#define GX_POLL_MAX    300     /* about 30 s before giving up */
-#define GX_POLL_OFF    100     /* about 10 s to wait for release */
+#define GX_POLL_MS     35      /* fast detection polling period */
+#define GX_POLL_MAX    850     /* about 30 s before giving up */
+#define GX_POLL_OFF    280     /* about 10 s to wait for release */
 #define GX_RECOVERY_OFF_POLLS 2 /* ~1 s worst-case with failed FDT probes */
 #define GX_VERIFY_MAX_ATTEMPTS 1 /* report each press immediately to PAM/GNOME */
 
 /* Only at initial cold login: an FDT threshold can trigger on 2/6 zones
  * before the finger reaches the full 5/6 coverage, wasting one of the three
  * physical attempts. Retain the exact same per-image matcher threshold.
- * A partial but strong persistent touch is allowed after 600ms so this never
+ * A partial but strong persistent touch is allowed after 250ms so this never
  * becomes an indefinite 5-zone-only gate; 1-2 zones cannot trigger a bad
  * partial capture. Ordinary warm LOCK and the S3 calibration are UNCHANGED. */
-#define GX_COLD_CONTACT_READY_US G_GINT64_CONSTANT(100000)
-#define GX_COLD_PARTIAL_GRACE_US G_GINT64_CONSTANT(600000)
+#define GX_COLD_CONTACT_READY_US G_GINT64_CONSTANT(80000)
+#define GX_COLD_PARTIAL_GRACE_US G_GINT64_CONSTANT(250000)
 static gboolean
 gx_cold_contact_gate_ready (gboolean contact, guint zones,
                             gint64 now_us, gint64 *first_us)
@@ -4311,6 +4345,8 @@ gx_score_probe_against_print (FpPrint *tmpl,
    * raster already serialized in the SAME enrolled view and requires all
    * strict photometric gates to pass.  No scores are summed across views.
    */
+  gboolean match_diag = g_getenv ("GXFP_MATCH_DIAGNOSTICS") != NULL;
+
   for (guint i = 0; views && i < views->len; i++)
     {
       int score = gx_sift_match (probe, g_ptr_array_index (views, i));
@@ -4318,6 +4354,9 @@ gx_score_probe_against_print (FpPrint *tmpl,
       view_scores[i] = score;
       if (score > best)
         best = score;
+
+      if (!match_diag && best >= GX_MATCH_THRESHOLD)
+        return best;
 
       for (guint rank = 0; rank < G_N_ELEMENTS (top); rank++)
         if (score > top[rank])
@@ -4368,7 +4407,7 @@ gx_score_probe_against_print (FpPrint *tmpl,
       best < GX_MATCH_THRESHOLD && views)
     {
       static const double angles[] = {
-        -6.0, 6.0, -12.0, 12.0, -18.0, 18.0, -24.0, 24.0, -30.0, 30.0
+        -12.0, 12.0, -24.0, 24.0, -30.0, 30.0
       };
       guint angle_count = G_N_ELEMENTS (angles);
       for (guint a = 0; a < angle_count; a++)
@@ -4663,39 +4702,36 @@ gx_capture_auth_same_press (FpiDeviceGoodix51A0 *self,
 
   if (cleanup_needed && !self->capture_recovery_pending)
     {
-      gint64 t_cleanup = perf_qa ? g_get_monotonic_time () : 0;
-      gboolean cleanup_ok = gx_send_capture_cleanup (self);
-      if (perf_qa)
-        fp_warn ("GXFP51A0 CAPTURE_PERF_QA cleanup_ms=%ld ok=%d",
-                 (long) ((g_get_monotonic_time () - t_cleanup) / 1000),
-                 cleanup_ok ? 1 : 0);
-      if (!cleanup_ok)
+      if ((tmpl || gallery) && best_probe &&
+          best_score >= GX_MATCH_THRESHOLD)
         {
-          fp_warn ("GXFP51A0 same-press final cleanup failed");
-          /* Authenticated TLS image + completed biometric match came BEFORE
-           * the protocol cleanup. A missing post-capture FDT response must
-           * retire this TLS session, but not retroactively erase valid
-           * positive biometric evidence. Never apply to enroll, a negative
-           * score, missing/partial image or a cancelled operation. */
-          if (g_strcmp0 (g_getenv ("GXFP_POSTAUTH_CLEANUP_DEFER_QA"), "1") == 0 &&
-              (tmpl || gallery) && best_probe &&
-              best_score >= GX_MATCH_THRESHOLD &&
-              self->capture_recovery_pending)
-            {
-              self->force_cold_reset = TRUE;
-              fp_warn ("GXFP51A0 POSTAUTH_CLEANUP_DEFER_QA "
-                       "authenticated score=%d; retiring failed TLS context "
-                       "at Close; positive first press preserved", best_score);
-            }
-          else
-            g_clear_pointer (&best_probe, gx_sift_free);
+          /* Positive authentication already succeeded on an authenticated TLS
+           * frame. Defer the ~420 ms FDT-up/dummy-image/NAV/FDT-down cleanup
+           * until gx_dev_close() (after PAM/GNOME has already unlocked). */
+          self->deferred_cleanup_pending = TRUE;
+          if (perf_qa)
+            fp_warn ("GXFP51A0 CAPTURE_PERF_QA cleanup=deferred_to_close");
         }
       else
         {
-          /* Any image-level retry evidence was already consumed immediately
-           * above so it could help the SAME press.  Cleanup may itself observe
-           * fresh retry evidence; account for that independently here. */
-          gx_capture_pacing_success (self);
+          gint64 t_cleanup = perf_qa ? g_get_monotonic_time () : 0;
+          gboolean cleanup_ok = gx_send_capture_cleanup (self);
+          if (perf_qa)
+            fp_warn ("GXFP51A0 CAPTURE_PERF_QA cleanup_ms=%ld ok=%d",
+                     (long) ((g_get_monotonic_time () - t_cleanup) / 1000),
+                     cleanup_ok ? 1 : 0);
+          if (!cleanup_ok)
+            {
+              fp_warn ("GXFP51A0 same-press final cleanup failed");
+              g_clear_pointer (&best_probe, gx_sift_free);
+            }
+          else
+            {
+              /* Any image-level retry evidence was already consumed immediately
+               * above so it could help the SAME press.  Cleanup may itself observe
+               * fresh retry evidence; account for that independently here. */
+              gx_capture_pacing_success (self);
+            }
         }
     }
 
@@ -5120,7 +5156,7 @@ gx_transport_open (FpDevice *dev, GError **error)
   const gchar *path;
   guint8 mode = SPI_MODE_0 | SPI_CS_HIGH;
   guint8 bits = 8;
-  guint32 speed = 4000000;
+  guint32 speed = 8000000;
 
   path = fpi_device_get_udev_data (dev, FPI_DEVICE_UDEV_SUBTYPE_SPIDEV);
   if (!path || !*path)
@@ -5243,6 +5279,7 @@ gx_warm_abandon (FpiDeviceGoodix51A0 *self)
    * close_notify over a session that may no longer exist. */
   self->warm_valid = FALSE;
   self->production_ready = FALSE;
+  self->deferred_cleanup_pending = FALSE;
   self->fast_first_poll_armed = FALSE;
   self->have_fdt = FALSE;
   self->bg_dirty = FALSE;
@@ -5707,6 +5744,8 @@ gx_dev_close (FpDevice *dev)
   FpiDeviceGoodix51A0 *self = FPI_DEVICE_GOODIX51A0 (dev);
 
   g_clear_handle_id (&self->poll_id, g_source_remove);
+
+  gx_flush_deferred_cleanup (self);
 
   /* Close may be requested more than once around a short-lived fprintd Claim:
    * the first close marks production_ready=FALSE, while later cleanup can call
@@ -6216,6 +6255,7 @@ fpi_device_goodix51a0_init (FpiDeviceGoodix51A0 *self)
   self->capture_retry_seen = FALSE;
   self->capture_pacing_suppressed = FALSE;
   self->capture_recovery_pending = FALSE;
+  self->deferred_cleanup_pending = FALSE;
   self->cold_verify_placement_budget = 2;
   self->warm_last_activity_us = 0;
   self->bg_last_refresh_us = 0;
